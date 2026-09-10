@@ -14,6 +14,8 @@ Open it from the popup **Data & Metadata** section, or from the Chrome command *
 
 **Profile.** Pick a profile, or search a permission set. The page shows that parent's object, user, and custom permissions. Pick an object for FLS.
 
+**Compare.** Pick two subjects. Each side can be a user, a profile, or a permission set. The tables show left vs right and default to differences only. Pick an object to compare FLS.
+
 ## Tabs
 
 - **Objects.** CRUD, View All, and Modify All.

@@ -84,6 +84,26 @@ test.describe("Permissions", () => {
     await expect(page.getByTestId("pm-switch-user")).toBeVisible();
   });
 
+  test("user picker has Me and active-only", async ({page, extensionId}) => {
+    await openPage(page, extensionId);
+    await expect(page.getByTestId("pm-select-me")).toBeVisible();
+    await page.getByTestId("pm-user-input").fill("Integration");
+    await expect(page.getByTestId("pm-user-dropdown")).toBeVisible({timeout: 5000});
+    await expect(page.getByTestId("pm-user-dropdown")).toContainText("System Administrator");
+  });
+
+  test("compare lens diffs two profiles", async ({page, extensionId}) => {
+    await openPage(page, extensionId);
+    await page.locator("label[for='pm-mode-compare']").click();
+    await expect(page.getByTestId("pm-compare-left")).toBeVisible();
+    await page.locator("#pm-compare-left-kind-profile").locator("xpath=..").locator("label").click();
+    await page.locator("#pm-compare-right-kind-profile").locator("xpath=..").locator("label").click();
+    await page.getByTestId("pm-compare-left").locator("select").selectOption({label: "System Administrator"});
+    await page.getByTestId("pm-compare-right").locator("select").selectOption({label: "Standard User"});
+    await expect(page.getByTestId("pm-diff-table")).toBeVisible({timeout: 10000});
+    await expect(page.getByTestId("pm-diff-table")).toContainText("Account");
+  });
+
   test("profile lens lists object permissions", async ({page, extensionId}) => {
     await openPage(page, extensionId);
     await page.locator("label[for='pm-mode-profile']").click();

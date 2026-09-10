@@ -7,6 +7,7 @@ import {
   OLS_KEYS,
   searchUsers,
   getUserById,
+  getUserByUsername,
   listProfiles,
   searchPermissionSets,
   getPermissionSetsByIds,
@@ -24,7 +25,10 @@ import {
   buildCustomPerms,
   summarizeSnapshot,
   matrixToCsv,
-  parentKindLabel
+  parentKindLabel,
+  diffObjectRows,
+  diffGrants,
+  diffFls
 } from "./permission-matrix-data.js";
 
 let h = React.createElement;
@@ -32,8 +36,46 @@ let h = React.createElement;
 const MODES = [
   {key: "user", label: "User"},
   {key: "object", label: "Object"},
-  {key: "profile", label: "Profile"}
+  {key: "profile", label: "Profile"},
+  {key: "compare", label: "Compare"}
 ];
+
+const COMPARE_KINDS = [
+  {key: "user", label: "User"},
+  {key: "profile", label: "Profile"},
+  {key: "permissionSet", label: "Permission set"}
+];
+
+const RECENT_LIMIT = 8;
+
+function recentUsersKey(host) {
+  return host + "_permissionsRecentUsers";
+}
+
+function loadRecentUsers(host) {
+  try {
+    const raw = localStorage.getItem(recentUsersKey(host));
+    return raw ? JSON.parse(raw) : [];
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentUser(host, user) {
+  const slim = {
+    Id: user.Id,
+    Name: user.Name,
+    Username: user.Username,
+    Email: user.Email,
+    IsActive: user.IsActive,
+    Alias: user.Alias,
+    ProfileId: user.ProfileId,
+    Profile: user.Profile
+  };
+  const next = [slim].concat(loadRecentUsers(host).filter(item => item.Id !== user.Id)).slice(0, RECENT_LIMIT);
+  localStorage.setItem(recentUsersKey(host), JSON.stringify(next));
+  return next;
+}
 
 const SECTIONS = [
   {key: "objects", label: "Objects"},
@@ -84,6 +126,26 @@ class Model {
     this.hideNoAccess = true;
     this.hideNonPermissionable = false;
     this.hideUngrantedUserPerms = true;
+    this.hideUnchanged = true;
+    this.activeUsersOnly = true;
+    this.recentUsers = loadRecentUsers(sfHost);
+    this.userHighlight = -1;
+    this.compareLeftKind = args.get("leftKind") || "user";
+    this.compareRightKind = args.get("rightKind") || "user";
+    this.compareLeft = null;
+    this.compareRight = null;
+    this.compareLeftQuery = "";
+    this.compareRightQuery = "";
+    this.compareResultsLeft = [];
+    this.compareResultsRight = [];
+    this.showCompareResultsLeft = false;
+    this.showCompareResultsRight = false;
+    this.leftSnapshot = null;
+    this.rightSnapshot = null;
+    this.objectDiffs = [];
+    this.userPermDiffs = [];
+    this.customPermDiffs = [];
+    this.flsDiffs = [];
 
     this.userSearchTimer = null;
     this.permSetSearchTimer = null;
@@ -170,6 +232,16 @@ class Model {
     if (this.mode === "object" && this.selectedParents.length) {
       args.set("parentIds", this.selectedParents.map(parent => parent.id).join(","));
     }
+    if (this.mode === "compare") {
+      args.set("leftKind", this.compareLeftKind);
+      args.set("rightKind", this.compareRightKind);
+      if (this.compareLeft) {
+        args.set("leftId", this.compareLeft.id || this.compareLeft.Id);
+      }
+      if (this.compareRight) {
+        args.set("rightId", this.compareRight.id || this.compareRight.Id);
+      }
+    }
     history.replaceState(null, "", location.pathname + "?" + args.toString());
   }
 
@@ -196,10 +268,15 @@ class Model {
   setUserQuery(value) {
     this.userQuery = value;
     this.showUserResults = true;
+    this.userHighlight = 0;
     if (this.userSearchTimer) {
       clearTimeout(this.userSearchTimer);
     }
     const term = value.trim();
+    if (!term) {
+      this.userResults = this.recentUsers;
+      return;
+    }
     if (term.length < 2) {
       this.userResults = [];
       return;
@@ -211,8 +288,9 @@ class Model {
 
   async runUserSearch(term) {
     try {
-      this.userResults = await searchUsers(term);
+      this.userResults = await searchUsers(term, {activeOnly: this.activeUsersOnly});
       this.showUserResults = true;
+      this.userHighlight = this.userResults.length ? 0 : -1;
     } catch (err) {
       this.errorMessage = err.message;
       this.userResults = [];
@@ -224,7 +302,9 @@ class Model {
     this.userQuery = user.Name;
     this.userResults = [];
     this.showUserResults = false;
+    this.userHighlight = -1;
     this.errorMessage = null;
+    this.recentUsers = saveRecentUser(this.sfHost, user);
     this.syncUrl();
     try {
       this.parents = await getUserAssignments(user.Id);
@@ -233,6 +313,42 @@ class Model {
       this.errorMessage = err.message;
     }
     await this.refreshMatrix();
+  }
+
+  async selectMe() {
+    const username = this.userInfoModel && this.userInfoModel.userName;
+    if (!username || username === "Unknown") {
+      this.errorMessage = "Current user is not loaded yet.";
+      return;
+    }
+    const user = await getUserByUsername(username);
+    if (!user) {
+      this.errorMessage = "Could not find the current user.";
+      return;
+    }
+    await this.selectUser(user);
+  }
+
+  onUserKeyDown(key) {
+    if (key === "Escape") {
+      this.showUserResults = false;
+      this.userHighlight = -1;
+      return;
+    }
+    if (!this.showUserResults || !this.userResults.length) {
+      return;
+    }
+    if (key === "ArrowDown") {
+      this.userHighlight = Math.min(this.userResults.length - 1, this.userHighlight + 1);
+      return;
+    }
+    if (key === "ArrowUp") {
+      this.userHighlight = Math.max(0, this.userHighlight - 1);
+      return;
+    }
+    if (key === "Enter" && this.userHighlight >= 0) {
+      this.spinFor(this.selectUser(this.userResults[this.userHighlight]));
+    }
   }
 
   clearUser() {
@@ -363,6 +479,9 @@ class Model {
     if (this.mode === "object") {
       return !!this.selectedObject;
     }
+    if (this.mode === "compare") {
+      return !!(this.compareLeft && this.compareRight);
+    }
     return !!this.selectedProfile;
   }
 
@@ -383,6 +502,10 @@ class Model {
       return;
     }
     try {
+      if (this.mode === "compare") {
+        await this.refreshCompare(gen);
+        return;
+      }
       let parents = [];
       let objectPerms = [];
       if (this.mode === "user") {
@@ -410,53 +533,198 @@ class Model {
       if (gen !== this.loadGen) {
         return;
       }
-
-      const parentIds = parents.map(parent => parent.id);
-      const fieldNames = this.systemPermFields.map(field => field.name);
-      const [flagRecords, customAccess, fieldBundle] = await Promise.all([
-        getPermissionSetFlags(parentIds, fieldNames),
-        getCustomPermissionAccess(parentIds),
-        this.selectedObject
-          ? this.loadFieldBundle(parentIds, this.selectedObject.name)
-          : Promise.resolve({fields: [], fieldPerms: []})
-      ]);
+      const snapshot = await this.buildSnapshot(parents, objectPerms, this.selectedObject && this.selectedObject.name);
       if (gen !== this.loadGen) {
         return;
       }
-
-      const matrix = this.selectedObject
-        ? buildMatrix({
-          fields: fieldBundle.fields,
-          parents,
-          objectPerms: this.mode === "object" ? objectPerms : objectPerms.filter(row => row.SobjectType === this.selectedObject.name),
-          fieldPerms: fieldBundle.fieldPerms,
-          sobject: this.selectedObject.name,
-          sobjectLabels: this.sobjectLabels
-        })
-        : {ols: null, fls: [], objectRows: []};
-
-      this.objectRows = this.mode === "object"
-        ? (matrix.objectRows || buildObjectRows({parents, objectPerms, sobjectLabels: this.sobjectLabels}))
-        : buildObjectRows({parents, objectPerms, sobjectLabels: this.sobjectLabels});
-      this.matrix = matrix;
-      this.userPerms = buildUserPerms({parents, fields: this.systemPermFields, records: flagRecords});
-      this.customPerms = buildCustomPerms({
-        parents,
-        accessRows: customAccess.accessRows,
-        customPerms: customAccess.customPerms
-      });
-      this.summary = summarizeSnapshot({
-        parents,
-        objectRows: this.objectRows,
-        userPerms: this.userPerms,
-        customPerms: this.customPerms
-      });
+      this.applySnapshot(snapshot);
       if (this.selectedObject) {
         this.infoMessage = "Field list is limited to fields you can describe.";
       }
     } catch (err) {
       this.clearResults();
       this.errorMessage = err.message || String(err);
+    }
+  }
+
+  async buildSnapshot(parents, objectPerms, sobjectName) {
+    const parentIds = parents.map(parent => parent.id);
+    const fieldNames = this.systemPermFields.map(field => field.name);
+    const [flagRecords, customAccess, fieldBundle] = await Promise.all([
+      getPermissionSetFlags(parentIds, fieldNames),
+      getCustomPermissionAccess(parentIds),
+      sobjectName ? this.loadFieldBundle(parentIds, sobjectName) : Promise.resolve({fields: [], fieldPerms: []})
+    ]);
+    const matrix = sobjectName
+      ? buildMatrix({
+        fields: fieldBundle.fields,
+        parents,
+        objectPerms: objectPerms.filter(row => row.SobjectType === sobjectName),
+        fieldPerms: fieldBundle.fieldPerms,
+        sobject: sobjectName,
+        sobjectLabels: this.sobjectLabels
+      })
+      : {ols: null, fls: [], objectRows: []};
+    const objectRows = buildObjectRows({parents, objectPerms, sobjectLabels: this.sobjectLabels});
+    const userPerms = buildUserPerms({parents, fields: this.systemPermFields, records: flagRecords});
+    const customPerms = buildCustomPerms({
+      parents,
+      accessRows: customAccess.accessRows,
+      customPerms: customAccess.customPerms
+    });
+    return {
+      parents,
+      matrix,
+      objectRows,
+      userPerms,
+      customPerms,
+      summary: summarizeSnapshot({parents, objectRows, userPerms, customPerms})
+    };
+  }
+
+  applySnapshot(snapshot) {
+    this.parents = snapshot.parents;
+    this.matrix = snapshot.matrix;
+    this.objectRows = snapshot.objectRows;
+    this.userPerms = snapshot.userPerms;
+    this.customPerms = snapshot.customPerms;
+    this.summary = snapshot.summary;
+  }
+
+  async snapshotForSubject(subject, kind) {
+    if (kind === "user") {
+      const parents = await getUserAssignments(subject.Id);
+      const objectPerms = await getObjectPermissions(parents.map(parent => parent.id));
+      return this.buildSnapshot(parents, objectPerms, this.selectedObject && this.selectedObject.name);
+    }
+    const parent = subject.id ? subject : await this.parentFromId(subject.Id || subject.id);
+    const objectPerms = await getObjectPermissions([parent.id]);
+    return this.buildSnapshot([parent], objectPerms, this.selectedObject && this.selectedObject.name);
+  }
+
+  async parentFromId(id) {
+    const found = this.profiles.find(item => item.id === id || item.profileId === id);
+    if (found) {
+      return found;
+    }
+    const loaded = await getPermissionSetsByIds([id]);
+    return loaded[0];
+  }
+
+  async refreshCompare(gen) {
+    const [leftSnapshot, rightSnapshot] = await Promise.all([
+      this.snapshotForSubject(this.compareLeft, this.compareLeftKind),
+      this.snapshotForSubject(this.compareRight, this.compareRightKind)
+    ]);
+    if (gen !== this.loadGen) {
+      return;
+    }
+    this.leftSnapshot = leftSnapshot;
+    this.rightSnapshot = rightSnapshot;
+    this.objectDiffs = diffObjectRows(leftSnapshot.objectRows, rightSnapshot.objectRows);
+    this.userPermDiffs = diffGrants(leftSnapshot.userPerms, rightSnapshot.userPerms);
+    this.customPermDiffs = diffGrants(leftSnapshot.customPerms, rightSnapshot.customPerms);
+    this.flsDiffs = diffFls(leftSnapshot.matrix && leftSnapshot.matrix.fls, rightSnapshot.matrix && rightSnapshot.matrix.fls);
+    this.summary = {
+      assignmentCount: (leftSnapshot.parents.length) + " / " + (rightSnapshot.parents.length),
+      objectCount: this.objectDiffs.filter(item => item.changed).length,
+      createCount: this.objectDiffs.filter(item => item.left.create !== item.right.create).length,
+      userPermCount: this.userPermDiffs.filter(item => item.changed).length,
+      customPermCount: this.customPermDiffs.filter(item => item.changed).length,
+      viewAllData: false,
+      modifyAllData: false
+    };
+    this.matrix = leftSnapshot.matrix;
+    this.objectRows = leftSnapshot.objectRows;
+    this.userPerms = leftSnapshot.userPerms;
+    this.customPerms = leftSnapshot.customPerms;
+    this.parents = leftSnapshot.parents.concat(rightSnapshot.parents);
+  }
+
+  compareLabel(side) {
+    const subject = side === "left" ? this.compareLeft : this.compareRight;
+    if (!subject) {
+      return side === "left" ? "Left" : "Right";
+    }
+    return subject.label || subject.Name || subject.Username || (side === "left" ? "Left" : "Right");
+  }
+
+  async setCompareKind(side, kind) {
+    if (side === "left") {
+      this.compareLeftKind = kind;
+      this.compareLeft = null;
+      this.compareLeftQuery = "";
+    } else {
+      this.compareRightKind = kind;
+      this.compareRight = null;
+      this.compareRightQuery = "";
+    }
+    this.syncUrl();
+    await this.refreshMatrix();
+  }
+
+  async selectCompareSubject(side, subject) {
+    if (side === "left") {
+      this.compareLeft = subject;
+      this.compareLeftQuery = subject.label || subject.Name || "";
+      this.showCompareResultsLeft = false;
+      this.compareResultsLeft = [];
+    } else {
+      this.compareRight = subject;
+      this.compareRightQuery = subject.label || subject.Name || "";
+      this.showCompareResultsRight = false;
+      this.compareResultsRight = [];
+    }
+    this.syncUrl();
+    await this.refreshMatrix();
+  }
+
+  setCompareQuery(side, value) {
+    const kind = side === "left" ? this.compareLeftKind : this.compareRightKind;
+    if (side === "left") {
+      this.compareLeftQuery = value;
+      this.showCompareResultsLeft = true;
+    } else {
+      this.compareRightQuery = value;
+      this.showCompareResultsRight = true;
+    }
+    const term = value.trim();
+    if (kind === "user") {
+      if (!term) {
+        const recents = this.recentUsers;
+        if (side === "left") {
+          this.compareResultsLeft = recents;
+        } else {
+          this.compareResultsRight = recents;
+        }
+        return;
+      }
+      if (term.length < 2) {
+        return;
+      }
+    }
+    if (this.permSetSearchTimer) {
+      clearTimeout(this.permSetSearchTimer);
+    }
+    this.permSetSearchTimer = setTimeout(() => {
+      this.spinFor(this.runCompareSearch(side, term));
+    }, 250);
+  }
+
+  async runCompareSearch(side, term) {
+    const kind = side === "left" ? this.compareLeftKind : this.compareRightKind;
+    let results = [];
+    if (kind === "user") {
+      results = await searchUsers(term, {activeOnly: this.activeUsersOnly});
+    } else if (kind === "permissionSet") {
+      results = await searchPermissionSets(term);
+    }
+    if (side === "left") {
+      this.compareResultsLeft = results;
+      this.showCompareResultsLeft = true;
+    } else {
+      this.compareResultsRight = results;
+      this.showCompareResultsRight = true;
     }
   }
 
@@ -478,6 +746,58 @@ class Model {
         return true;
       }
       return row.sobject.toLowerCase().includes(term) || (row.label && row.label.toLowerCase().includes(term));
+    });
+  }
+
+  filteredObjectDiffs() {
+    const term = this.objectFilter.trim().toLowerCase();
+    return this.objectDiffs.filter(row => {
+      if (this.hideUnchanged && !row.changed) {
+        return false;
+      }
+      if (!term) {
+        return true;
+      }
+      return row.sobject.toLowerCase().includes(term) || (row.label && row.label.toLowerCase().includes(term));
+    });
+  }
+
+  filteredUserPermDiffs() {
+    const term = this.permFilter.trim().toLowerCase();
+    return this.userPermDiffs.filter(row => {
+      if (this.hideUnchanged && !row.changed) {
+        return false;
+      }
+      if (!term) {
+        return true;
+      }
+      return String(row.label).toLowerCase().includes(term) || String(row.key).toLowerCase().includes(term);
+    });
+  }
+
+  filteredCustomPermDiffs() {
+    const term = this.permFilter.trim().toLowerCase();
+    return this.customPermDiffs.filter(row => {
+      if (this.hideUnchanged && !row.changed) {
+        return false;
+      }
+      if (!term) {
+        return true;
+      }
+      return String(row.label).toLowerCase().includes(term) || String(row.name || "").toLowerCase().includes(term);
+    });
+  }
+
+  filteredFlsDiffs() {
+    const term = this.fieldFilter.trim().toLowerCase();
+    return this.flsDiffs.filter(row => {
+      if (this.hideUnchanged && !row.changed) {
+        return false;
+      }
+      if (!term) {
+        return true;
+      }
+      return row.name.toLowerCase().includes(term) || (row.label && row.label.toLowerCase().includes(term));
     });
   }
 
@@ -605,6 +925,12 @@ class App extends React.Component {
     this.onExportCsv = this.onExportCsv.bind(this);
     this.onCopyCsv = this.onCopyCsv.bind(this);
     this.onSwitchToUser = this.onSwitchToUser.bind(this);
+    this.onSelectMe = this.onSelectMe.bind(this);
+    this.onUserKeyDown = this.onUserKeyDown.bind(this);
+    this.onUserFocus = this.onUserFocus.bind(this);
+    this.onToggleActiveOnly = this.onToggleActiveOnly.bind(this);
+    this.onToggleHideUnchanged = this.onToggleHideUnchanged.bind(this);
+    this.onCompareKind = this.onCompareKind.bind(this);
     this.onDocumentClick = this.onDocumentClick.bind(this);
   }
 
@@ -618,10 +944,12 @@ class App extends React.Component {
 
   onDocumentClick() {
     let {model} = this.props;
-    if (model.showUserResults || model.showObjectResults || model.showPermSetResults) {
+    if (model.showUserResults || model.showObjectResults || model.showPermSetResults || model.showCompareResultsLeft || model.showCompareResultsRight) {
       model.showUserResults = false;
       model.showObjectResults = false;
       model.showPermSetResults = false;
+      model.showCompareResultsLeft = false;
+      model.showCompareResultsRight = false;
       model.didUpdate();
     }
   }
@@ -639,6 +967,68 @@ class App extends React.Component {
   onUserQuery(e) {
     e.stopPropagation();
     this.props.model.setUserQuery(e.target.value);
+    this.props.model.didUpdate();
+  }
+
+  onUserFocus(e) {
+    e.stopPropagation();
+    let {model} = this.props;
+    if (!model.userQuery.trim() && model.recentUsers.length) {
+      model.userResults = model.recentUsers;
+      model.showUserResults = true;
+      model.userHighlight = 0;
+      model.didUpdate();
+    }
+  }
+
+  onUserKeyDown(e) {
+    const key = e.key;
+    if (key === "ArrowDown" || key === "ArrowUp" || key === "Enter" || key === "Escape") {
+      e.preventDefault();
+      this.props.model.onUserKeyDown(key);
+      this.props.model.didUpdate();
+    }
+  }
+
+  onSelectMe() {
+    this.props.model.spinFor(this.props.model.selectMe());
+    this.props.model.didUpdate();
+  }
+
+  onToggleActiveOnly(e) {
+    this.props.model.activeUsersOnly = e.target.checked;
+    if (this.props.model.userQuery.trim().length >= 2) {
+      this.props.model.spinFor(this.props.model.runUserSearch(this.props.model.userQuery.trim()));
+    }
+    this.props.model.didUpdate();
+  }
+
+  onToggleHideUnchanged(e) {
+    this.props.model.hideUnchanged = e.target.checked;
+    this.props.model.didUpdate();
+  }
+
+  onCompareKind(side, kind) {
+    this.props.model.spinFor(this.props.model.setCompareKind(side, kind));
+    this.props.model.didUpdate();
+  }
+
+  onCompareQuery(side, e) {
+    e.stopPropagation();
+    this.props.model.setCompareQuery(side, e.target.value);
+    this.props.model.didUpdate();
+  }
+
+  onSelectCompareSubject(side, subject) {
+    this.props.model.spinFor(this.props.model.selectCompareSubject(side, subject));
+    this.props.model.didUpdate();
+  }
+
+  onCompareProfile(side, e) {
+    const profile = this.props.model.profiles.find(item => item.id === e.target.value);
+    if (profile) {
+      this.props.model.spinFor(this.props.model.selectCompareSubject(side, profile));
+    }
     this.props.model.didUpdate();
   }
 
@@ -765,16 +1155,35 @@ class App extends React.Component {
     return h("div", {className: "slds-form-element"},
       h("label", {className: "slds-form-element__label", htmlFor: "pm-user"}, "User"),
       h("div", {className: "slds-form-element__control pm-relative", onClick: e => e.stopPropagation()},
-        h("input", {
-          id: "pm-user",
-          "data-testid": "pm-user-input",
-          className: "slds-input",
-          type: "search",
-          placeholder: "Search name, username, email, or alias",
-          value: model.userQuery,
-          onChange: this.onUserQuery,
-          onFocus: this.onUserQuery
-        }),
+        h("div", {className: "slds-grid slds-gutters_xx-small"},
+          h("div", {className: "slds-col"},
+            h("input", {
+              id: "pm-user",
+              "data-testid": "pm-user-input",
+              className: "slds-input",
+              type: "search",
+              placeholder: "Search name, username, email, or alias",
+              value: model.userQuery,
+              onChange: this.onUserQuery,
+              onFocus: this.onUserFocus,
+              onKeyDown: this.onUserKeyDown,
+              autoComplete: "off"
+            })
+          ),
+          h("div", {className: "slds-col slds-grow-none"},
+            h("button", {
+              type: "button",
+              className: "slds-button slds-button_neutral",
+              "data-testid": "pm-select-me",
+              onClick: this.onSelectMe
+            }, "Me")
+          )
+        ),
+        h("label", {className: "slds-checkbox slds-m-top_xx-small"},
+          h("input", {type: "checkbox", checked: model.activeUsersOnly, onChange: this.onToggleActiveOnly}),
+          h("span", {className: "slds-checkbox_faux"}),
+          h("span", {className: "slds-form-element__label"}, "Active only")
+        ),
         model.selectedUser
           ? h("div", {className: "pm-selected-chip"},
             h("span", {className: "slds-badge", "data-testid": "pm-selected-user"}, model.selectedUser.Username || model.selectedUser.Name),
@@ -782,11 +1191,25 @@ class App extends React.Component {
           )
           : null,
         model.showUserResults && model.userResults.length
-          ? this.renderDropdown(
-            model.userResults,
-            this.onSelectUser,
-            user => user.Name + " — " + user.Username + (user.IsActive ? "" : " (Inactive)"),
-            user => user.Id
+          ? h("div", {className: "pm-dropdown", role: "listbox", "data-testid": "pm-user-dropdown"},
+            !model.userQuery.trim()
+              ? h("div", {className: "pm-dropdown-hint"}, "Recent")
+              : null,
+            model.userResults.map((user, index) =>
+              h("button", {
+                type: "button",
+                key: user.Id,
+                className: index === model.userHighlight ? "pm-dropdown-active" : "",
+                onClick: () => this.onSelectUser(user)
+              },
+              h("div", {className: "pm-user-name"}, user.Name + (user.IsActive ? "" : " (Inactive)")),
+              h("div", {className: "pm-user-meta"},
+                (user.Username || "")
+                + (user.Alias ? " · " + user.Alias : "")
+                + (user.Profile && user.Profile.Name ? " · " + user.Profile.Name : "")
+              )
+              )
+            )
           )
           : null
       )
@@ -1277,10 +1700,90 @@ class App extends React.Component {
     if (model.mode === "object") {
       return "Select an object to see which profiles and permission sets grant OLS. Add extra columns if you need them.";
     }
+    if (model.mode === "compare") {
+      return "Pick a left and right user, profile, or permission set to see what differs.";
+    }
     return "Select a profile or permission set to see its object, user, and custom permissions.";
   }
 
+  renderCompareSide(model, side) {
+    const kind = side === "left" ? model.compareLeftKind : model.compareRightKind;
+    const query = side === "left" ? model.compareLeftQuery : model.compareRightQuery;
+    const results = side === "left" ? model.compareResultsLeft : model.compareResultsRight;
+    const show = side === "left" ? model.showCompareResultsLeft : model.showCompareResultsRight;
+    const selected = side === "left" ? model.compareLeft : model.compareRight;
+    const inputId = "pm-compare-" + side;
+    return h("div", {className: "slds-form-element", "data-testid": "pm-compare-" + side},
+      h("label", {className: "slds-form-element__label"}, side === "left" ? "Left" : "Right"),
+      h("div", {className: "slds-form-element__control"},
+        h("div", {className: "slds-radio_button-group slds-m-bottom_xx-small"},
+          COMPARE_KINDS.map(item =>
+            h("span", {key: item.key, className: "slds-button slds-radio_button"},
+              h("input", {
+                type: "radio",
+                id: inputId + "-kind-" + item.key,
+                name: inputId + "-kind",
+                checked: kind === item.key,
+                onChange: () => this.onCompareKind(side, item.key)
+              }),
+              h("label", {className: "slds-radio_button__label", htmlFor: inputId + "-kind-" + item.key},
+                h("span", {className: "slds-radio_faux"}, item.label)
+              )
+            )
+          )
+        ),
+        kind === "profile"
+          ? h("select", {
+            className: "slds-select",
+            value: selected && selected.id ? selected.id : "",
+            onChange: e => this.onCompareProfile(side, e)
+          },
+          h("option", {value: ""}, "Select a profile"),
+          model.profiles.map(profile => h("option", {key: profile.id, value: profile.id}, profile.label))
+          )
+          : h("div", {className: "pm-relative", onClick: e => e.stopPropagation()},
+            h("input", {
+              id: inputId,
+              className: "slds-input",
+              type: "search",
+              placeholder: kind === "user" ? "Search users" : "Search permission sets",
+              value: query,
+              onChange: e => this.onCompareQuery(side, e)
+            }),
+            selected
+              ? h("div", {className: "pm-selected-chip"},
+                h("span", {className: "slds-badge"}, selected.label || selected.Name || selected.Username)
+              )
+              : null,
+            show && results.length
+              ? h("div", {className: "pm-dropdown", role: "listbox"},
+                results.map(item =>
+                  h("button", {
+                    type: "button",
+                    key: item.Id || item.id,
+                    onClick: () => this.onSelectCompareSubject(side, item)
+                  }, item.Name || item.label)
+                )
+              )
+              : null
+          )
+      )
+    );
+  }
+
   renderBody(model) {
+    if (model.mode === "compare") {
+      if (model.section === "fields") {
+        return this.renderFlsDiffTable(model);
+      }
+      if (model.section === "userPerms") {
+        return this.renderUserPermDiffTable(model);
+      }
+      if (model.section === "customPerms") {
+        return this.renderCustomPermDiffTable(model);
+      }
+      return this.renderObjectDiffTable(model);
+    }
     if (model.section === "fields") {
       return this.renderFlsTable(model);
     }
@@ -1291,6 +1794,169 @@ class App extends React.Component {
       return this.renderCustomPermTable(model);
     }
     return this.renderObjectTable(model);
+  }
+
+  renderDiffToolbar(model) {
+    return h("label", {className: "slds-checkbox_toggle slds-m-bottom_x-small"},
+      h("span", {className: "slds-form-element__label"}, "Differences only"),
+      h("input", {
+        type: "checkbox",
+        checked: model.hideUnchanged,
+        onChange: this.onToggleHideUnchanged,
+        "data-testid": "pm-diff-only"
+      }),
+      h("span", {className: "slds-checkbox_faux_container"},
+        h("span", {className: "slds-checkbox_faux"}),
+        h("span", {className: "slds-checkbox_on"}, "On"),
+        h("span", {className: "slds-checkbox_off"}, "Off")
+      )
+    );
+  }
+
+  renderObjectDiffTable(model) {
+    if (!model.canLoad()) {
+      return h("p", {"data-testid": "pm-empty"}, this.emptyMessage(model));
+    }
+    const rows = model.filteredObjectDiffs();
+    const leftLabel = model.compareLabel("left");
+    const rightLabel = model.compareLabel("right");
+    return h("div", {},
+      this.renderDiffToolbar(model),
+      h("p", {className: "slds-text-body_small slds-m-bottom_x-small"}, rows.length + " of " + model.objectDiffs.length + " objects"),
+      rows.length
+        ? h("div", {className: "pm-table-wrap"},
+          h("table", {className: "slds-table slds-table_cell-buffer slds-table_bordered slds-table_striped", "data-testid": "pm-diff-table"},
+            h("thead", {},
+              h("tr", {},
+                h("th", {scope: "col"}, "Object"),
+                OLS_KEYS.map(item => h("th", {key: item.key, scope: "col"}, item.label))
+              ),
+              h("tr", {className: "pm-subhead"},
+                h("th", {scope: "col"}, ""),
+                OLS_KEYS.map(item => h("th", {key: item.key + "-lr", scope: "col"}, leftLabel + " / " + rightLabel))
+              )
+            ),
+            h("tbody", {},
+              rows.map(row =>
+                h("tr", {key: row.sobject, className: row.changed ? "pm-row-diff" : ""},
+                  h("th", {scope: "row"}, row.sobject),
+                  OLS_KEYS.map(item =>
+                    h("td", {key: item.key, className: !!row.left[item.key] !== !!row.right[item.key] ? "pm-cell-diff" : ""},
+                      accessCell(row.left[item.key], false),
+                      " / ",
+                      accessCell(row.right[item.key], false)
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+        : h("p", {"data-testid": "pm-empty"}, "No object differences match the filter.")
+    );
+  }
+
+  renderUserPermDiffTable(model) {
+    if (!model.canLoad()) {
+      return h("p", {"data-testid": "pm-empty"}, this.emptyMessage(model));
+    }
+    const rows = model.filteredUserPermDiffs();
+    return h("div", {},
+      this.renderDiffToolbar(model),
+      rows.length
+        ? h("div", {className: "pm-table-wrap"},
+          h("table", {className: "slds-table slds-table_cell-buffer slds-table_bordered slds-table_striped", "data-testid": "pm-diff-userperms"},
+            h("thead", {},
+              h("tr", {},
+                h("th", {scope: "col"}, "Permission"),
+                h("th", {scope: "col"}, model.compareLabel("left")),
+                h("th", {scope: "col"}, model.compareLabel("right"))
+              )
+            ),
+            h("tbody", {},
+              rows.map(row =>
+                h("tr", {key: row.key, className: row.changed ? "pm-row-diff" : ""},
+                  h("th", {scope: "row"}, row.label),
+                  h("td", {}, accessCell(row.leftGranted, false)),
+                  h("td", {}, accessCell(row.rightGranted, false))
+                )
+              )
+            )
+          )
+        )
+        : h("p", {"data-testid": "pm-empty"}, "No user permission differences.")
+    );
+  }
+
+  renderCustomPermDiffTable(model) {
+    if (!model.canLoad()) {
+      return h("p", {"data-testid": "pm-empty"}, this.emptyMessage(model));
+    }
+    const rows = model.filteredCustomPermDiffs();
+    return h("div", {},
+      this.renderDiffToolbar(model),
+      rows.length
+        ? h("div", {className: "pm-table-wrap"},
+          h("table", {className: "slds-table slds-table_cell-buffer slds-table_bordered slds-table_striped", "data-testid": "pm-diff-customperms"},
+            h("thead", {},
+              h("tr", {},
+                h("th", {scope: "col"}, "Permission"),
+                h("th", {scope: "col"}, model.compareLabel("left")),
+                h("th", {scope: "col"}, model.compareLabel("right"))
+              )
+            ),
+            h("tbody", {},
+              rows.map(row =>
+                h("tr", {key: row.key, className: row.changed ? "pm-row-diff" : ""},
+                  h("th", {scope: "row"}, row.label || row.name),
+                  h("td", {}, accessCell(row.leftGranted, false)),
+                  h("td", {}, accessCell(row.rightGranted, false))
+                )
+              )
+            )
+          )
+        )
+        : h("p", {"data-testid": "pm-empty"}, "No custom permission differences.")
+    );
+  }
+
+  renderFlsDiffTable(model) {
+    if (!model.selectedObject) {
+      return h("p", {"data-testid": "pm-empty"}, "Pick an object to compare field permissions.");
+    }
+    if (!model.canLoad()) {
+      return h("p", {"data-testid": "pm-empty"}, this.emptyMessage(model));
+    }
+    const rows = model.filteredFlsDiffs();
+    return h("div", {},
+      this.renderDiffToolbar(model),
+      rows.length
+        ? h("div", {className: "pm-table-wrap"},
+          h("table", {className: "slds-table slds-table_cell-buffer slds-table_bordered slds-table_striped", "data-testid": "pm-diff-fls"},
+            h("thead", {},
+              h("tr", {},
+                h("th", {scope: "col"}, "Field"),
+                h("th", {scope: "col"}, model.compareLabel("left") + " Read"),
+                h("th", {scope: "col"}, model.compareLabel("left") + " Edit"),
+                h("th", {scope: "col"}, model.compareLabel("right") + " Read"),
+                h("th", {scope: "col"}, model.compareLabel("right") + " Edit")
+              )
+            ),
+            h("tbody", {},
+              rows.map(row =>
+                h("tr", {key: row.name, className: row.changed ? "pm-row-diff" : ""},
+                  h("th", {scope: "row"}, row.name),
+                  h("td", {className: row.leftRead !== row.rightRead ? "pm-cell-diff" : ""}, accessCell(row.leftRead, row.alwaysRead)),
+                  h("td", {className: row.leftEdit !== row.rightEdit ? "pm-cell-diff" : ""}, accessCell(row.leftEdit, row.alwaysEdit)),
+                  h("td", {className: row.leftRead !== row.rightRead ? "pm-cell-diff" : ""}, accessCell(row.rightRead, row.alwaysRead)),
+                  h("td", {className: row.leftEdit !== row.rightEdit ? "pm-cell-diff" : ""}, accessCell(row.rightEdit, row.alwaysEdit))
+                )
+              )
+            )
+          )
+        )
+        : h("p", {"data-testid": "pm-empty"}, "No field differences.")
+    );
   }
 
   render() {
@@ -1349,6 +2015,12 @@ class App extends React.Component {
                 : null,
               model.mode === "profile"
                 ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderScopeSearch(model))
+                : null,
+              model.mode === "compare"
+                ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderCompareSide(model, "left"))
+                : null,
+              model.mode === "compare"
+                ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderCompareSide(model, "right"))
                 : null,
               h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderObjectPicker(model))
             ),

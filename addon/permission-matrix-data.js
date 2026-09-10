@@ -102,21 +102,32 @@ export function parentKindLabel(kind) {
   return "Permission Set";
 }
 
-export async function searchUsers(term) {
+export async function searchUsers(term, options) {
   const escaped = escapeSoql(term.trim());
   if (!escaped) {
     return [];
   }
-  const soql = "SELECT Id, Name, Username, Email, IsActive, Alias, ProfileId, Profile.Name"
+  const activeOnly = options && options.activeOnly;
+  let soql = "SELECT Id, Name, Username, Email, IsActive, Alias, ProfileId, Profile.Name"
     + " FROM User WHERE (Name LIKE '%" + escaped + "%' OR Username LIKE '%" + escaped + "%'"
-    + " OR Email LIKE '%" + escaped + "%' OR Alias LIKE '%" + escaped + "%')"
-    + " ORDER BY IsActive DESC, Name LIMIT 20";
+    + " OR Email LIKE '%" + escaped + "%' OR Alias LIKE '%" + escaped + "%')";
+  if (activeOnly) {
+    soql += " AND IsActive = true";
+  }
+  soql += " ORDER BY IsActive DESC, Name LIMIT 50";
   return queryAll(soql);
 }
 
 export async function getUserById(userId) {
   const records = await queryAll(
     "SELECT Id, Name, Username, Email, IsActive, Alias, ProfileId, Profile.Name FROM User WHERE Id = " + soqlQuote(userId) + " LIMIT 1"
+  );
+  return records[0] || null;
+}
+
+export async function getUserByUsername(username) {
+  const records = await queryAll(
+    "SELECT Id, Name, Username, Email, IsActive, Alias, ProfileId, Profile.Name FROM User WHERE Username = " + soqlQuote(username) + " LIMIT 1"
   );
   return records[0] || null;
 }
@@ -492,6 +503,106 @@ export function buildCustomPerms({parents, accessRows, customPerms}) {
       granted: true,
       sources: sourcesByPerm[id]
     };
+  }).sort((a, b) => a.name.localeCompare(b.name));
+}
+
+export function diffObjectRows(leftRows, rightRows) {
+  const map = new Map();
+  for (const row of leftRows || []) {
+    map.set(row.sobject, {
+      sobject: row.sobject,
+      label: row.label,
+      left: row.effective,
+      right: emptyOls()
+    });
+  }
+  for (const row of rightRows || []) {
+    const existing = map.get(row.sobject);
+    if (existing) {
+      existing.right = row.effective;
+    } else {
+      map.set(row.sobject, {
+        sobject: row.sobject,
+        label: row.label,
+        left: emptyOls(),
+        right: row.effective
+      });
+    }
+  }
+  return Array.from(map.values()).map(item => {
+    item.changed = OLS_KEYS.some(key => (!!item.left[key.key]) !== (!!item.right[key.key]));
+    return item;
+  }).sort((a, b) => a.sobject.localeCompare(b.sobject));
+}
+
+export function diffGrants(leftList, rightList) {
+  const map = new Map();
+  for (const grant of leftList || []) {
+    map.set(grant.key, {
+      key: grant.key,
+      label: grant.label,
+      name: grant.name,
+      leftGranted: !!grant.granted,
+      rightGranted: false
+    });
+  }
+  for (const grant of rightList || []) {
+    const existing = map.get(grant.key);
+    if (existing) {
+      existing.rightGranted = !!grant.granted;
+    } else {
+      map.set(grant.key, {
+        key: grant.key,
+        label: grant.label,
+        name: grant.name,
+        leftGranted: false,
+        rightGranted: !!grant.granted
+      });
+    }
+  }
+  return Array.from(map.values()).map(item => {
+    item.changed = item.leftGranted !== item.rightGranted;
+    return item;
+  }).sort((a, b) => String(a.label || a.name || a.key).localeCompare(String(b.label || b.name || b.key)));
+}
+
+export function diffFls(leftFls, rightFls) {
+  const map = new Map();
+  for (const field of leftFls || []) {
+    map.set(field.name, {
+      name: field.name,
+      label: field.label,
+      type: field.type,
+      leftRead: !!field.effective.read,
+      leftEdit: !!field.effective.edit,
+      rightRead: false,
+      rightEdit: false,
+      alwaysRead: !!field.alwaysRead,
+      alwaysEdit: !!field.alwaysEdit
+    });
+  }
+  for (const field of rightFls || []) {
+    const existing = map.get(field.name);
+    if (existing) {
+      existing.rightRead = !!field.effective.read;
+      existing.rightEdit = !!field.effective.edit;
+    } else {
+      map.set(field.name, {
+        name: field.name,
+        label: field.label,
+        type: field.type,
+        leftRead: false,
+        leftEdit: false,
+        rightRead: !!field.effective.read,
+        rightEdit: !!field.effective.edit,
+        alwaysRead: !!field.alwaysRead,
+        alwaysEdit: !!field.alwaysEdit
+      });
+    }
+  }
+  return Array.from(map.values()).map(item => {
+    item.changed = item.leftRead !== item.rightRead || item.leftEdit !== item.rightEdit;
+    return item;
   }).sort((a, b) => a.name.localeCompare(b.name));
 }
 

@@ -116,3 +116,31 @@
   font-weight: 700;
   margin-top: 0.25rem;
 }
+
+.pm-dropdown-hint {
+  padding: 0.35rem 0.75rem;
+  color: var(--slds-g-color-neutral-base-30, #706e6b);
+  font-size: 0.75rem;
+  text-transform: uppercase;
+}
+
+.pm-dropdown-active {
+  background: var(--slds-g-color-neutral-base-95, #f3f3f3);
+}
+
+.pm-user-name {
+  font-weight: 600;
+}
+
+.pm-user-meta {
+  color: var(--slds-g-color-neutral-base-30, #706e6b);
+  font-size: 0.75rem;
+}
+
+.pm-cell-diff {
+  background: var(--slds-g-color-warning-base-95, #fef1e3);
+}
+
+.pm-row-diff th {
+  font-weight: 700;
+}
