@@ -144,3 +144,17 @@
 .pm-row-diff th {
   font-weight: 700;
 }
+
+.pm-org-objects {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  margin-bottom: 0.5rem;
+}
+
+.pm-result-badges {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.25rem;
+  align-items: center;
+}

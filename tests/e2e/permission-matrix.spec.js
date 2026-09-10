@@ -31,10 +31,10 @@ test.describe("Permissions", () => {
     await page.waitForSelector("[data-testid='pm-page']", {timeout: 10000});
   }
 
-  test("loads user lens and empty state", async ({page, extensionId}) => {
+  test("loads subject picker and empty state", async ({page, extensionId}) => {
     await openPage(page, extensionId);
     await expect(page.getByTestId("pm-page")).toBeVisible();
-    await expect(page.getByTestId("pm-modes")).toBeVisible();
+    await expect(page.getByTestId("pm-subject-kinds")).toBeVisible();
     await expect(page.getByTestId("pm-empty")).toContainText("Select a user");
   });
 
@@ -74,14 +74,13 @@ test.describe("Permissions", () => {
     await expect(page.getByTestId("pm-export-csv")).toBeEnabled();
   });
 
-  test("object lens loads parent OLS matrix", async ({page, extensionId}) => {
+  test("object without a subject loads grantor OLS columns", async ({page, extensionId}) => {
     await openPage(page, extensionId);
-    await page.locator("label[for='pm-mode-object']").click();
     await page.getByTestId("pm-object-input").fill("Account");
     await page.locator(".pm-dropdown button").first().click();
     await expect(page.getByTestId("pm-ols-table")).toBeVisible({timeout: 10000});
     await expect(page.getByTestId("pm-ols-table")).toContainText("System Administrator");
-    await expect(page.getByTestId("pm-switch-user")).toBeVisible();
+    await expect(page.getByTestId("pm-switch-user")).toHaveCount(0);
   });
 
   test("user picker has Me and active-only", async ({page, extensionId}) => {
@@ -92,25 +91,35 @@ test.describe("Permissions", () => {
     await expect(page.getByTestId("pm-user-dropdown")).toContainText("System Administrator");
   });
 
-  test("compare lens diffs two profiles", async ({page, extensionId}) => {
+  test("compare diffs two profiles", async ({page, extensionId}) => {
     await openPage(page, extensionId);
-    await page.locator("label[for='pm-mode-compare']").click();
-    await expect(page.getByTestId("pm-compare-left")).toBeVisible();
-    await page.locator("#pm-compare-left-kind-profile").locator("xpath=..").locator("label").click();
+    await page.locator("label[for='pm-subject-kind-profile']").click();
+    const profileSelect = page.getByTestId("pm-profile-select");
+    await expect(profileSelect.locator("option").nth(1)).toHaveCount(1, {timeout: 10000});
+    await profileSelect.selectOption({label: "System Administrator"});
+    await page.getByTestId("pm-compare-toggle").click();
+    await expect(page.getByTestId("pm-compare-right")).toBeVisible();
     await page.locator("#pm-compare-right-kind-profile").locator("xpath=..").locator("label").click();
-    await page.getByTestId("pm-compare-left").locator("select").selectOption({label: "System Administrator"});
     await page.getByTestId("pm-compare-right").locator("select").selectOption({label: "Standard User"});
     await expect(page.getByTestId("pm-diff-table")).toBeVisible({timeout: 10000});
     await expect(page.getByTestId("pm-diff-table")).toContainText("Account");
   });
 
-  test("profile lens lists object permissions", async ({page, extensionId}) => {
+  test("profile subject lists object permissions", async ({page, extensionId}) => {
     await openPage(page, extensionId);
-    await page.locator("label[for='pm-mode-profile']").click();
+    await page.locator("label[for='pm-subject-kind-profile']").click();
     const profileSelect = page.getByTestId("pm-profile-select");
     await expect(profileSelect.locator("option").nth(1)).toHaveCount(1, {timeout: 10000});
     await profileSelect.selectOption({label: "System Administrator"});
     await expect(page.getByTestId("pm-ols-table")).toBeVisible({timeout: 10000});
     await expect(page.getByTestId("pm-summary")).toBeVisible();
+  });
+
+  test("org matrix modal opens with default objects", async ({page, extensionId}) => {
+    await openPage(page, extensionId);
+    await page.getByTestId("pm-org-export").click();
+    await expect(page.getByTestId("pm-org-modal")).toBeVisible();
+    await expect(page.getByTestId("pm-org-modal")).toContainText("Account");
+    await expect(page.getByTestId("pm-org-download")).toBeEnabled();
   });
 });

@@ -5,6 +5,10 @@ import {PageHeader} from "./components/PageHeader.js";
 import {UserInfoModel, createSpinForMethod, copyToClipboard, downloadCsvFile, getSobjectsList, applyProductionStyling} from "./utils.js";
 import {
   OLS_KEYS,
+  SUBJECT_KINDS,
+  GRANTOR_COLUMN_CAP,
+  DEFAULT_ORG_OBJECTS,
+  ORG_GRANTOR_CAP_DEFAULT,
   searchUsers,
   getUserById,
   getUserByUsername,
@@ -25,6 +29,11 @@ import {
   buildCustomPerms,
   summarizeSnapshot,
   matrixToCsv,
+  diffsToCsv,
+  orgMatrixToCsv,
+  loadOrgMatrix,
+  selectVisibleGrantors,
+  clampOrgGrantorCap,
   parentKindLabel,
   diffObjectRows,
   diffGrants,
@@ -32,13 +41,6 @@ import {
 } from "./permission-matrix-data.js";
 
 let h = React.createElement;
-
-const MODES = [
-  {key: "user", label: "User"},
-  {key: "object", label: "Object"},
-  {key: "profile", label: "Profile"},
-  {key: "compare", label: "Compare"}
-];
 
 const COMPARE_KINDS = [
   {key: "user", label: "User"},
@@ -95,8 +97,28 @@ class Model {
     this.infoMessage = null;
     this.loadGen = 0;
 
-    this.mode = MODES.some(item => item.key === args.get("mode")) ? args.get("mode") : "user";
+    this.subjectKind = SUBJECT_KINDS.some(item => item.key === args.get("subjectKind"))
+      ? args.get("subjectKind")
+      : (args.get("mode") === "profile" ? "profile" : "user");
     this.section = SECTIONS.some(item => item.key === args.get("section")) ? args.get("section") : "objects";
+    this.compareEnabled = args.get("compare") === "1" || args.get("mode") === "compare";
+    this.showHelp = false;
+    this.grantorHidden = 0;
+    this.grantorTotal = 0;
+    this.orgExport = {
+      open: false,
+      objects: DEFAULT_ORG_OBJECTS.slice(),
+      cap: ORG_GRANTOR_CAP_DEFAULT,
+      includeProfile: true,
+      includePermissionSet: true,
+      includeGroup: true,
+      objectQuery: "",
+      objectResults: [],
+      rows: [],
+      truncated: false,
+      error: null,
+      loading: false
+    };
     this.sobjects = [];
     this.sobjectLabels = {};
     this.profiles = [];
@@ -130,8 +152,8 @@ class Model {
     this.activeUsersOnly = true;
     this.recentUsers = loadRecentUsers(sfHost);
     this.userHighlight = -1;
-    this.compareLeftKind = args.get("leftKind") || "user";
-    this.compareRightKind = args.get("rightKind") || "user";
+    this.compareLeftKind = args.get("leftKind") || this.subjectKind;
+    this.compareRightKind = args.get("compareKind") || args.get("rightKind") || "user";
     this.compareLeft = null;
     this.compareRight = null;
     this.compareLeftQuery = "";
@@ -185,8 +207,9 @@ class Model {
         this.objectQuery = this.selectedObject.name;
       }
 
-      const userId = args.get("userId");
+      const userId = args.get("subjectId") && this.subjectKind === "user" ? args.get("subjectId") : args.get("userId");
       if (userId) {
+        this.subjectKind = "user";
         const user = await getUserById(userId);
         if (user) {
           this.selectedUser = user;
@@ -195,18 +218,55 @@ class Model {
         }
       }
 
-      const profileId = args.get("profileId");
+      const profileId = (this.subjectKind !== "user" && args.get("subjectId")) || args.get("profileId");
       if (profileId) {
         this.selectedProfile = this.profiles.find(profile => profile.profileId === profileId || profile.id === profileId) || null;
         if (!this.selectedProfile) {
           const found = await getPermissionSetsByIds([profileId]);
           this.selectedProfile = found[0] || null;
         }
+        if (this.selectedProfile && this.selectedProfile.kind === "group") {
+          this.subjectKind = "permissionSet";
+        } else if (this.selectedProfile && this.selectedProfile.kind === "permissionSet") {
+          this.subjectKind = "permissionSet";
+        } else if (this.selectedProfile) {
+          this.subjectKind = "profile";
+        }
       }
 
       const parentIds = (args.get("parentIds") || "").split(",").map(id => id.trim()).filter(Boolean);
       if (parentIds.length) {
         this.selectedParents = await getPermissionSetsByIds(parentIds);
+      }
+
+      const compareId = args.get("compareId") || args.get("rightId");
+      if (compareId) {
+        this.compareEnabled = true;
+        if (this.compareRightKind === "user") {
+          this.compareRight = await getUserById(compareId);
+        } else {
+          this.compareRight = this.profiles.find(item => item.id === compareId || item.profileId === compareId)
+            || (await getPermissionSetsByIds([compareId]))[0] || null;
+        }
+        if (this.compareRight) {
+          this.compareRightQuery = this.compareRight.label || this.compareRight.Name || "";
+        }
+      }
+
+      const leftId = args.get("leftId");
+      if (leftId && !this.selectedUser && !this.selectedProfile) {
+        this.compareEnabled = true;
+        this.subjectKind = args.get("leftKind") || this.subjectKind;
+        if (this.subjectKind === "user") {
+          const user = await getUserById(leftId);
+          if (user) {
+            this.selectedUser = user;
+            this.userQuery = user.Name;
+          }
+        } else {
+          this.selectedProfile = this.profiles.find(item => item.id === leftId || item.profileId === leftId)
+            || (await getPermissionSetsByIds([leftId]))[0] || null;
+        }
       }
 
       await this.refreshMatrix();
@@ -218,43 +278,71 @@ class Model {
   syncUrl() {
     const args = new URLSearchParams();
     args.set("host", this.sfHost);
-    args.set("mode", this.mode);
+    args.set("subjectKind", this.subjectKind);
     args.set("section", this.section);
     if (this.selectedObject) {
       args.set("objectType", this.selectedObject.name);
     }
-    if (this.mode === "user" && this.selectedUser) {
-      args.set("userId", this.selectedUser.Id);
+    if (this.subjectKind === "user" && this.selectedUser) {
+      args.set("subjectId", this.selectedUser.Id);
     }
-    if (this.mode === "profile" && this.selectedProfile) {
-      args.set("profileId", this.selectedProfile.profileId || this.selectedProfile.id);
+    if (this.subjectKind !== "user" && this.selectedProfile) {
+      args.set("subjectId", this.selectedProfile.profileId || this.selectedProfile.id);
     }
-    if (this.mode === "object" && this.selectedParents.length) {
+    if (this.selectedParents.length) {
       args.set("parentIds", this.selectedParents.map(parent => parent.id).join(","));
     }
-    if (this.mode === "compare") {
-      args.set("leftKind", this.compareLeftKind);
-      args.set("rightKind", this.compareRightKind);
-      if (this.compareLeft) {
-        args.set("leftId", this.compareLeft.id || this.compareLeft.Id);
-      }
+    if (this.compareEnabled) {
+      args.set("compare", "1");
+      args.set("compareKind", this.compareRightKind);
       if (this.compareRight) {
-        args.set("rightId", this.compareRight.id || this.compareRight.Id);
+        args.set("compareId", this.compareRight.id || this.compareRight.Id);
       }
     }
     history.replaceState(null, "", location.pathname + "?" + args.toString());
   }
 
-  setMode(mode) {
-    this.mode = mode;
-    this.matrix = null;
-    this.objectRows = [];
-    this.userPerms = [];
-    this.customPerms = [];
-    this.summary = null;
+  viewKind() {
+    if (this.compareEnabled && this.hasSubject() && this.compareRight) {
+      return "compare";
+    }
+    if (this.hasSubject()) {
+      return "lookup";
+    }
+    if (this.selectedObject) {
+      return "objectOnly";
+    }
+    return "idle";
+  }
+
+  hasSubject() {
+    if (this.subjectKind === "user") {
+      return !!this.selectedUser;
+    }
+    return !!this.selectedProfile;
+  }
+
+  setSubjectKind(kind) {
+    this.subjectKind = kind;
+    this.selectedUser = null;
+    this.selectedProfile = null;
+    this.userQuery = "";
+    this.permSetQuery = "";
+    this.parents = [];
+    this.clearResults();
     this.errorMessage = null;
-    if (mode !== "fields") {
-      this.section = this.section === "fields" && !this.selectedObject ? "objects" : this.section;
+    if (this.section === "fields" && !this.selectedObject) {
+      this.section = "objects";
+    }
+    this.syncUrl();
+    this.spinFor(this.refreshMatrix());
+  }
+
+  setCompareEnabled(enabled) {
+    this.compareEnabled = !!enabled;
+    if (!this.compareEnabled) {
+      this.compareRight = null;
+      this.compareRightQuery = "";
     }
     this.syncUrl();
     this.spinFor(this.refreshMatrix());
@@ -418,7 +506,7 @@ class Model {
   async runPermSetSearch(term) {
     try {
       const results = await searchPermissionSets(term);
-      if (this.mode === "profile") {
+      if (this.subjectKind === "permissionSet" && !this.selectedProfile) {
         this.permSetResults = results;
       } else {
         const selected = new Set(this.selectedParents.map(parent => parent.id));
@@ -465,24 +553,8 @@ class Model {
     await this.refreshMatrix();
   }
 
-  switchToUserMode() {
-    this.mode = "user";
-    this.errorMessage = null;
-    this.syncUrl();
-    this.spinFor(this.refreshMatrix());
-  }
-
   canLoad() {
-    if (this.mode === "user") {
-      return !!this.selectedUser;
-    }
-    if (this.mode === "object") {
-      return !!this.selectedObject;
-    }
-    if (this.mode === "compare") {
-      return !!(this.compareLeft && this.compareRight);
-    }
-    return !!this.selectedProfile;
+    return this.viewKind() !== "idle";
   }
 
   clearResults() {
@@ -497,34 +569,45 @@ class Model {
     const gen = ++this.loadGen;
     this.errorMessage = null;
     this.infoMessage = null;
+    this.grantorHidden = 0;
+    this.grantorTotal = 0;
     if (!this.canLoad()) {
       this.clearResults();
       return;
     }
     try {
-      if (this.mode === "compare") {
+      if (this.viewKind() === "compare") {
         await this.refreshCompare(gen);
         return;
       }
       let parents = [];
       let objectPerms = [];
-      if (this.mode === "user") {
-        parents = this.parents.length ? this.parents : await getUserAssignments(this.selectedUser.Id);
-        this.parents = parents;
-        objectPerms = await getObjectPermissions(parents.map(parent => parent.id));
-      } else if (this.mode === "object") {
+      if (this.viewKind() === "objectOnly") {
         const loaded = await getParentsForSobject(this.selectedObject.name);
         if (gen !== this.loadGen) {
           return;
         }
         const extra = this.selectedParents.filter(parent => !loaded.parents.some(item => item.id === parent.id));
-        parents = loaded.parents.concat(extra);
+        const merged = loaded.parents.concat(extra);
+        const visible = selectVisibleGrantors(merged, {
+          pinnedIds: this.selectedParents.map(parent => parent.id),
+          cap: GRANTOR_COLUMN_CAP
+        });
+        parents = visible.parents;
+        this.grantorHidden = visible.hidden;
+        this.grantorTotal = visible.total;
         this.parents = parents;
-        objectPerms = loaded.objectPerms;
-        if (extra.length) {
-          const extraPerms = await getObjectPermissions(extra.map(parent => parent.id), this.selectedObject.name);
+        const visibleIds = new Set(parents.map(parent => parent.id));
+        objectPerms = loaded.objectPerms.filter(row => visibleIds.has(row.ParentId));
+        const extraVisible = extra.filter(parent => visibleIds.has(parent.id));
+        if (extraVisible.length) {
+          const extraPerms = await getObjectPermissions(extraVisible.map(parent => parent.id), this.selectedObject.name);
           objectPerms = objectPerms.concat(extraPerms);
         }
+      } else if (this.subjectKind === "user") {
+        parents = this.parents.length ? this.parents : await getUserAssignments(this.selectedUser.Id);
+        this.parents = parents;
+        objectPerms = await getObjectPermissions(parents.map(parent => parent.id));
       } else {
         parents = [this.selectedProfile];
         this.parents = parents;
@@ -538,9 +621,14 @@ class Model {
         return;
       }
       this.applySnapshot(snapshot);
-      if (this.selectedObject) {
-        this.infoMessage = "Field list is limited to fields you can describe.";
+      const notices = [];
+      if (this.grantorHidden) {
+        notices.push("Showing " + parents.length + " of " + this.grantorTotal + " grantors. Download org matrix for the full list.");
       }
+      if (this.selectedObject) {
+        notices.push("Field list is limited to fields you can describe.");
+      }
+      this.infoMessage = notices.length ? notices.join(" ") : null;
     } catch (err) {
       this.clearResults();
       this.errorMessage = err.message || String(err);
@@ -612,8 +700,9 @@ class Model {
   }
 
   async refreshCompare(gen) {
+    const leftSubject = this.subjectKind === "user" ? this.selectedUser : this.selectedProfile;
     const [leftSnapshot, rightSnapshot] = await Promise.all([
-      this.snapshotForSubject(this.compareLeft, this.compareLeftKind),
+      this.snapshotForSubject(leftSubject, this.subjectKind),
       this.snapshotForSubject(this.compareRight, this.compareRightKind)
     ]);
     if (gen !== this.loadGen) {
@@ -642,7 +731,9 @@ class Model {
   }
 
   compareLabel(side) {
-    const subject = side === "left" ? this.compareLeft : this.compareRight;
+    const subject = side === "left"
+      ? (this.subjectKind === "user" ? this.selectedUser : this.selectedProfile)
+      : this.compareRight;
     if (!subject) {
       return side === "left" ? "Left" : "Right";
     }
@@ -844,7 +935,7 @@ class Model {
   }
 
   csvFileName() {
-    const parts = ["permissions", this.mode];
+    const parts = ["permissions", this.viewKind()];
     if (this.selectedUser) {
       parts.push(this.selectedUser.Username || this.selectedUser.Name);
     }
@@ -858,11 +949,21 @@ class Model {
   }
 
   buildCsv() {
+    if (this.viewKind() === "compare") {
+      return diffsToCsv({
+        leftLabel: this.compareLabel("left"),
+        rightLabel: this.compareLabel("right"),
+        objectName: this.selectedObject ? this.selectedObject.name : "",
+        objectDiffs: this.filteredObjectDiffs(),
+        flsDiffs: this.filteredFlsDiffs(),
+        userPermDiffs: this.filteredUserPermDiffs(),
+        customPermDiffs: this.filteredCustomPermDiffs()
+      });
+    }
     const filteredMatrix = this.matrix
       ? Object.assign({}, this.matrix, {fls: this.filteredFls()})
       : null;
     return matrixToCsv({
-      mode: this.mode,
       objectName: this.selectedObject ? this.selectedObject.name : "",
       parents: this.parents,
       matrix: filteredMatrix,
@@ -881,7 +982,84 @@ class Model {
   }
 
   hasExport() {
+    if (this.viewKind() === "compare") {
+      return !!(this.objectDiffs.length || this.flsDiffs.length || this.userPermDiffs.length || this.customPermDiffs.length);
+    }
     return !!(this.objectRows.length || (this.matrix && this.matrix.fls && this.matrix.fls.length) || this.userPerms.length || this.customPerms.length);
+  }
+
+  openOrgExport() {
+    this.orgExport.open = true;
+    this.orgExport.error = null;
+  }
+
+  closeOrgExport() {
+    this.orgExport.open = false;
+    this.orgExport.loading = false;
+  }
+
+  setOrgExportCap(value) {
+    this.orgExport.cap = clampOrgGrantorCap(value);
+  }
+
+  setOrgObjectQuery(value) {
+    this.orgExport.objectQuery = value;
+    const term = value.trim().toLowerCase();
+    if (!term) {
+      this.orgExport.objectResults = [];
+      return;
+    }
+    this.orgExport.objectResults = this.sobjects.filter(obj =>
+      (obj.name && obj.name.toLowerCase().includes(term))
+      || (obj.label && obj.label.toLowerCase().includes(term))
+    ).filter(obj => this.orgExport.objects.indexOf(obj.name) === -1).slice(0, 25);
+  }
+
+  addOrgObject(name) {
+    if (!name || this.orgExport.objects.indexOf(name) !== -1) {
+      return;
+    }
+    this.orgExport.objects = this.orgExport.objects.concat(name);
+    this.orgExport.objectQuery = "";
+    this.orgExport.objectResults = [];
+  }
+
+  removeOrgObject(name) {
+    this.orgExport.objects = this.orgExport.objects.filter(item => item !== name);
+  }
+
+  includeKinds() {
+    const kinds = [];
+    if (this.orgExport.includeProfile) {
+      kinds.push("profile");
+    }
+    if (this.orgExport.includePermissionSet) {
+      kinds.push("permissionSet");
+    }
+    if (this.orgExport.includeGroup) {
+      kinds.push("group");
+    }
+    return kinds;
+  }
+
+  async runOrgExport() {
+    this.orgExport.loading = true;
+    this.orgExport.error = null;
+    try {
+      const result = await loadOrgMatrix({
+        objectNames: this.orgExport.objects,
+        cap: this.orgExport.cap,
+        sobjectLabels: this.sobjectLabels,
+        includeKinds: this.includeKinds()
+      });
+      this.orgExport.rows = result.rows;
+      this.orgExport.truncated = result.truncated;
+      downloadCsvFile(orgMatrixToCsv(result.rows, result.truncated), "permissions-org-matrix.csv");
+      this.orgExport.open = false;
+    } catch (err) {
+      this.orgExport.error = err.message || String(err);
+    }
+    this.orgExport.loading = false;
   }
 }
 
@@ -902,7 +1080,14 @@ function sourceText(sources) {
 class App extends React.Component {
   constructor(props) {
     super(props);
-    this.onModeChange = this.onModeChange.bind(this);
+    this.onSubjectKind = this.onSubjectKind.bind(this);
+    this.onToggleCompare = this.onToggleCompare.bind(this);
+    this.onToggleHelp = this.onToggleHelp.bind(this);
+    this.onOpenOrgExport = this.onOpenOrgExport.bind(this);
+    this.onCloseOrgExport = this.onCloseOrgExport.bind(this);
+    this.onOrgDownload = this.onOrgDownload.bind(this);
+    this.onOrgObjectQuery = this.onOrgObjectQuery.bind(this);
+    this.onOrgCap = this.onOrgCap.bind(this);
     this.onSectionChange = this.onSectionChange.bind(this);
     this.onUserQuery = this.onUserQuery.bind(this);
     this.onSelectUser = this.onSelectUser.bind(this);
@@ -924,7 +1109,7 @@ class App extends React.Component {
     this.onToggleHideUngranted = this.onToggleHideUngranted.bind(this);
     this.onExportCsv = this.onExportCsv.bind(this);
     this.onCopyCsv = this.onCopyCsv.bind(this);
-    this.onSwitchToUser = this.onSwitchToUser.bind(this);
+
     this.onSelectMe = this.onSelectMe.bind(this);
     this.onUserKeyDown = this.onUserKeyDown.bind(this);
     this.onUserFocus = this.onUserFocus.bind(this);
@@ -932,14 +1117,25 @@ class App extends React.Component {
     this.onToggleHideUnchanged = this.onToggleHideUnchanged.bind(this);
     this.onCompareKind = this.onCompareKind.bind(this);
     this.onDocumentClick = this.onDocumentClick.bind(this);
+    this.onWindowKeyDown = this.onWindowKeyDown.bind(this);
   }
 
   componentDidMount() {
     document.addEventListener("click", this.onDocumentClick);
+    window.addEventListener("keydown", this.onWindowKeyDown, true);
   }
 
   componentWillUnmount() {
     document.removeEventListener("click", this.onDocumentClick);
+    window.removeEventListener("keydown", this.onWindowKeyDown, true);
+  }
+
+  onWindowKeyDown(e) {
+    if ((e.key === "Escape" || e.key === "Esc") && this.props.model.orgExport.open) {
+      e.stopPropagation();
+      this.props.model.closeOrgExport();
+      this.props.model.didUpdate();
+    }
   }
 
   onDocumentClick() {
@@ -954,8 +1150,59 @@ class App extends React.Component {
     }
   }
 
-  onModeChange(e) {
-    this.props.model.setMode(e.target.value);
+  onSubjectKind(kind) {
+    this.props.model.setSubjectKind(kind);
+    this.props.model.didUpdate();
+  }
+
+  onToggleCompare() {
+    this.props.model.setCompareEnabled(!this.props.model.compareEnabled);
+    this.props.model.didUpdate();
+  }
+
+  onToggleHelp() {
+    this.props.model.showHelp = !this.props.model.showHelp;
+    this.props.model.didUpdate();
+  }
+
+  onOpenOrgExport() {
+    this.props.model.openOrgExport();
+    this.props.model.didUpdate();
+  }
+
+  onCloseOrgExport() {
+    this.props.model.closeOrgExport();
+    this.props.model.didUpdate();
+  }
+
+  onOrgDownload() {
+    this.props.model.spinFor(this.props.model.runOrgExport());
+    this.props.model.didUpdate();
+  }
+
+  onOrgObjectQuery(e) {
+    e.stopPropagation();
+    this.props.model.setOrgObjectQuery(e.target.value);
+    this.props.model.didUpdate();
+  }
+
+  onAddOrgObject(name) {
+    this.props.model.addOrgObject(name);
+    this.props.model.didUpdate();
+  }
+
+  onRemoveOrgObject(name) {
+    this.props.model.removeOrgObject(name);
+    this.props.model.didUpdate();
+  }
+
+  onOrgCap(e) {
+    this.props.model.setOrgExportCap(e.target.value);
+    this.props.model.didUpdate();
+  }
+
+  onOrgKind(field, e) {
+    this.props.model.orgExport[field] = e.target.checked;
     this.props.model.didUpdate();
   }
 
@@ -1130,12 +1377,6 @@ class App extends React.Component {
     this.props.model.copyCsv();
   }
 
-  onSwitchToUser(e) {
-    e.preventDefault();
-    this.props.model.switchToUserMode();
-    this.props.model.didUpdate();
-  }
-
   renderDropdown(items, onPick, labelFn, keyFn) {
     if (!items.length) {
       return null;
@@ -1225,7 +1466,7 @@ class App extends React.Component {
           "data-testid": "pm-object-input",
           className: "slds-input",
           type: "search",
-          placeholder: model.mode === "user" ? "Optional. Pick an object for FLS" : "Search objects",
+          placeholder: model.hasSubject() ? "Optional. Pick an object for FLS" : "Search objects",
           value: model.objectQuery,
           onChange: this.onObjectQuery,
           onFocus: this.onObjectQuery
@@ -1362,48 +1603,38 @@ class App extends React.Component {
     if (!model.summary) {
       return null;
     }
-    const items = [
-      {label: "Assignments", value: String(model.summary.assignmentCount)},
-      {label: "Objects with access", value: String(model.summary.objectCount)},
-      {label: "Create", value: String(model.summary.createCount)},
-      {label: "User permissions", value: String(model.summary.userPermCount)},
-      {label: "Custom permissions", value: String(model.summary.customPermCount)},
-      {label: "View All Data", value: model.summary.viewAllData ? "Yes" : "No", warn: model.summary.viewAllData},
-      {label: "Modify All Data", value: model.summary.modifyAllData ? "Yes" : "No", warn: model.summary.modifyAllData}
-    ];
-    return h("div", {className: "pm-summary", "data-testid": "pm-summary"},
-      items.map(item =>
-        h("div", {key: item.label, className: "pm-summary-card" + (item.warn ? " pm-summary-card_warn" : "")},
-          h("div", {className: "pm-summary-label"}, item.label),
-          h("div", {className: "pm-summary-value"}, item.value)
-        )
-      )
-    );
+    const badges = [];
+    if (model.summary.viewAllData) {
+      badges.push(h("span", {key: "vad", className: "slds-badge slds-theme_warning"}, "View All Data Yes"));
+    }
+    if (model.summary.modifyAllData) {
+      badges.push(h("span", {key: "mad", className: "slds-badge slds-theme_warning"}, "Modify All Data Yes"));
+    }
+    if (model.viewKind() === "compare") {
+      badges.push(h("span", {key: "diff", className: "slds-badge"}, String(model.summary.objectCount) + " object diffs"));
+    }
+    if (!badges.length && !model.summary.viewAllData && !model.summary.modifyAllData) {
+      badges.push(h("span", {key: "vad-no", className: "slds-badge"}, "View All Data No"));
+    }
+    return h("div", {className: "pm-result-badges", "data-testid": "pm-summary"}, badges);
   }
 
   renderToolbar(model) {
-    return h("div", {className: "slds-grid slds-grid_align-spread slds-grid_vertical-align-center slds-wrap"},
-      h("div", {className: "slds-col"},
-        h("p", {className: "slds-text-body_small slds-text-color_weak"},
-          "Read-only. Effective access is Profile, Permission Set, and Permission Set Group assignments. This page does not write FLS or OLS."
-        )
-      ),
-      h("div", {className: "slds-col slds-text-align_right slds-m-left_small"},
-        h("button", {
-          type: "button",
-          className: "slds-button slds-button_neutral",
-          "data-testid": "pm-copy-csv",
-          disabled: !model.hasExport(),
-          onClick: this.onCopyCsv
-        }, "Copy CSV"),
-        h("button", {
-          type: "button",
-          className: "slds-button slds-button_brand",
-          "data-testid": "pm-export-csv",
-          disabled: !model.hasExport(),
-          onClick: this.onExportCsv
-        }, "Export CSV")
-      )
+    return h("div", {className: "slds-button-group"},
+      h("button", {
+        type: "button",
+        className: "slds-button slds-button_neutral",
+        "data-testid": "pm-copy-csv",
+        disabled: !model.hasExport(),
+        onClick: this.onCopyCsv
+      }, "Copy CSV"),
+      h("button", {
+        type: "button",
+        className: "slds-button slds-button_neutral",
+        "data-testid": "pm-export-csv",
+        disabled: !model.hasExport(),
+        onClick: this.onExportCsv
+      }, "Download CSV")
     );
   }
 
@@ -1436,13 +1667,13 @@ class App extends React.Component {
 
   renderObjectTable(model) {
     const rows = model.filteredObjectRows();
-    const isObjectMode = model.mode === "object";
     if (!model.canLoad()) {
       return h("p", {"data-testid": "pm-empty"}, this.emptyMessage(model));
     }
     if (!rows.length) {
       return h("p", {"data-testid": "pm-empty"}, "No object permissions match the filter.");
     }
+    const parents = model.parents;
     return h("div", {},
       h("div", {className: "slds-grid slds-grid_align-spread slds-grid_vertical-align-center slds-m-bottom_x-small slds-wrap"},
         h("input", {
@@ -1467,35 +1698,34 @@ class App extends React.Component {
       h("div", {className: "pm-table-wrap"},
         h("table", {className: "slds-table slds-table_cell-buffer slds-table_bordered slds-table_striped", "data-testid": "pm-ols-table"},
           h("thead", {},
-            isObjectMode
-              ? h("tr", {},
-                h("th", {scope: "col"}, "Source"),
-                OLS_KEYS.map(item => h("th", {key: item.key, scope: "col"}, item.label))
+            h("tr", {},
+              h("th", {scope: "col", className: "pm-sticky-corner"}, "Object"),
+              h("th", {scope: "col"}, "Label"),
+              parents.map(parent =>
+                h("th", {key: parent.id, scope: "col", colSpan: OLS_KEYS.length}, parent.label)
               )
-              : h("tr", {},
-                h("th", {scope: "col"}, "Object"),
-                h("th", {scope: "col"}, "Label"),
-                OLS_KEYS.map(item => h("th", {key: item.key, scope: "col"}, item.label))
-              )
+            ),
+            h("tr", {className: "pm-subhead"},
+              h("th", {scope: "col", className: "pm-sticky-corner"}, ""),
+              h("th", {scope: "col"}, ""),
+              parents.flatMap(parent => OLS_KEYS.map(item =>
+                h("th", {key: parent.id + "-" + item.key, scope: "col"}, item.label)
+              ))
+            )
           ),
           h("tbody", {},
-            isObjectMode
-              ? (rows[0] ? model.parents.map(parent => {
-                const ols = rows[0].byParent[parent.id] || {};
-                return h("tr", {key: parent.id},
-                  h("th", {scope: "row"}, parentKindLabel(parent.kind) + ": " + parent.label),
-                  OLS_KEYS.map(item => h("td", {key: item.key}, accessCell(!!ols[item.key], false)))
-                );
-              }) : null)
-              : rows.map(row =>
-                h("tr", {key: row.sobject},
-                  h("th", {scope: "row"}, row.sobject),
-                  h("td", {}, row.label),
-                  OLS_KEYS.map(item =>
-                    h("td", {key: item.key, title: sourceText(row.sources[item.key])}, accessCell(row.effective[item.key], false))
-                  )
-                )
+            rows.map(row =>
+              h("tr", {key: row.sobject},
+                h("th", {scope: "row"}, row.sobject),
+                h("td", {}, row.label),
+                parents.flatMap(parent => {
+                  const ols = (row.byParent && row.byParent[parent.id]) || {};
+                  return OLS_KEYS.map(item =>
+                    h("td", {key: parent.id + "-" + item.key, title: sourceText(row.sources[item.key])}, accessCell(!!ols[item.key], false))
+                  );
+                })
               )
+            )
           )
         )
       )
@@ -1510,7 +1740,7 @@ class App extends React.Component {
       return h("p", {"data-testid": "pm-empty"}, this.emptyMessage(model));
     }
     const rows = model.filteredFls();
-    const isObjectMode = model.mode === "object";
+    const parents = model.parents;
     return h("div", {},
       h("div", {className: "slds-grid slds-wrap slds-grid_vertical-align-center slds-m-bottom_x-small"},
         h("input", {
@@ -1544,57 +1774,35 @@ class App extends React.Component {
       h("div", {className: "pm-table-wrap"},
         h("table", {className: "slds-table slds-table_cell-buffer slds-table_bordered slds-table_striped", "data-testid": "pm-fls-table"},
           h("thead", {},
-            isObjectMode
-              ? [
-                h("tr", {key: "h1"},
-                  h("th", {scope: "col", className: "pm-sticky-corner"}, "Field"),
-                  h("th", {scope: "col"}, "Label"),
-                  model.parents.map(parent =>
-                    h("th", {key: parent.id, scope: "col", colSpan: 2}, parent.label)
-                  )
-                ),
-                h("tr", {key: "h2", className: "pm-subhead"},
-                  h("th", {scope: "col", className: "pm-sticky-corner"}, ""),
-                  h("th", {scope: "col"}, ""),
-                  model.parents.flatMap(parent => [
-                    h("th", {key: parent.id + "-r", scope: "col"}, "Read"),
-                    h("th", {key: parent.id + "-e", scope: "col"}, "Edit")
-                  ])
-                )
-              ]
-              : h("tr", {},
-                h("th", {scope: "col"}, "Field"),
-                h("th", {scope: "col"}, "Label"),
-                h("th", {scope: "col"}, "Type"),
-                h("th", {scope: "col"}, "Read"),
-                h("th", {scope: "col"}, "Edit"),
-                h("th", {scope: "col"}, "Read source"),
-                h("th", {scope: "col"}, "Edit source")
+            h("tr", {key: "h1"},
+              h("th", {scope: "col", className: "pm-sticky-corner"}, "Field"),
+              h("th", {scope: "col"}, "Label"),
+              parents.map(parent =>
+                h("th", {key: parent.id, scope: "col", colSpan: 2}, parent.label)
               )
+            ),
+            h("tr", {key: "h2", className: "pm-subhead"},
+              h("th", {scope: "col", className: "pm-sticky-corner"}, ""),
+              h("th", {scope: "col"}, ""),
+              parents.flatMap(parent => [
+                h("th", {key: parent.id + "-r", scope: "col"}, "Read"),
+                h("th", {key: parent.id + "-e", scope: "col"}, "Edit")
+              ])
+            )
           ),
           h("tbody", {},
             rows.map(field =>
-              isObjectMode
-                ? h("tr", {key: field.name},
-                  h("th", {scope: "row"}, field.name),
-                  h("td", {}, field.label),
-                  model.parents.flatMap(parent => {
-                    const cell = field.byParent[parent.id] || {read: false, edit: false};
-                    return [
-                      h("td", {key: parent.id + "-r"}, accessCell(cell.read, field.alwaysRead)),
-                      h("td", {key: parent.id + "-e"}, accessCell(cell.edit, field.alwaysEdit))
-                    ];
-                  })
-                )
-                : h("tr", {key: field.name},
-                  h("th", {scope: "row"}, field.name),
-                  h("td", {}, field.label),
-                  h("td", {}, field.type),
-                  h("td", {}, accessCell(field.effective.read, field.alwaysRead)),
-                  h("td", {}, accessCell(field.effective.edit, field.alwaysEdit)),
-                  h("td", {}, sourceText(field.sources.read)),
-                  h("td", {}, sourceText(field.sources.edit))
-                )
+              h("tr", {key: field.name},
+                h("th", {scope: "row"}, field.name),
+                h("td", {}, field.label),
+                parents.flatMap(parent => {
+                  const cell = (field.byParent && field.byParent[parent.id]) || {read: false, edit: false};
+                  return [
+                    h("td", {key: parent.id + "-r"}, accessCell(cell.read, field.alwaysRead)),
+                    h("td", {key: parent.id + "-e"}, accessCell(cell.edit, field.alwaysEdit))
+                  ];
+                })
+              )
             )
           )
         )
@@ -1635,8 +1843,7 @@ class App extends React.Component {
               h("tr", {},
                 h("th", {scope: "col"}, "Permission"),
                 h("th", {scope: "col"}, "API name"),
-                h("th", {scope: "col"}, "Granted"),
-                h("th", {scope: "col"}, "Granted by")
+                model.parents.map(parent => h("th", {key: parent.id, scope: "col"}, parent.label))
               )
             ),
             h("tbody", {},
@@ -1644,8 +1851,9 @@ class App extends React.Component {
                 h("tr", {key: perm.key},
                   h("th", {scope: "row"}, perm.label),
                   h("td", {}, perm.key),
-                  h("td", {}, accessCell(perm.granted, false)),
-                  h("td", {}, sourceText(perm.sources))
+                  model.parents.map(parent =>
+                    h("td", {key: parent.id}, accessCell(!!(perm.byParent && perm.byParent[parent.id]), false))
+                  )
                 )
               )
             )
@@ -1675,7 +1883,7 @@ class App extends React.Component {
               h("tr", {},
                 h("th", {scope: "col"}, "Label"),
                 h("th", {scope: "col"}, "API name"),
-                h("th", {scope: "col"}, "Granted by")
+                model.parents.map(parent => h("th", {key: parent.id, scope: "col"}, parent.label))
               )
             ),
             h("tbody", {},
@@ -1683,7 +1891,9 @@ class App extends React.Component {
                 h("tr", {key: perm.key},
                   h("th", {scope: "row"}, perm.label),
                   h("td", {}, perm.name),
-                  h("td", {}, sourceText(perm.sources))
+                  model.parents.map(parent =>
+                    h("td", {key: parent.id}, accessCell(!!(perm.byParent && perm.byParent[parent.id]), false))
+                  )
                 )
               )
             )
@@ -1694,14 +1904,11 @@ class App extends React.Component {
   }
 
   emptyMessage(model) {
-    if (model.mode === "user") {
-      return "Select a user to see effective object access, user permissions, and custom permissions.";
-    }
-    if (model.mode === "object") {
-      return "Select an object to see which profiles and permission sets grant OLS. Add extra columns if you need them.";
-    }
-    if (model.mode === "compare") {
+    if (model.compareEnabled && !model.compareRight) {
       return "Pick a left and right user, profile, or permission set to see what differs.";
+    }
+    if (model.subjectKind === "user") {
+      return "Select a user to see effective object access, user permissions, and custom permissions.";
     }
     return "Select a profile or permission set to see its object, user, and custom permissions.";
   }
@@ -1714,7 +1921,7 @@ class App extends React.Component {
     const selected = side === "left" ? model.compareLeft : model.compareRight;
     const inputId = "pm-compare-" + side;
     return h("div", {className: "slds-form-element", "data-testid": "pm-compare-" + side},
-      h("label", {className: "slds-form-element__label"}, side === "left" ? "Left" : "Right"),
+      h("label", {className: "slds-form-element__label"}, side === "left" ? "Left" : "Compare with"),
       h("div", {className: "slds-form-element__control"},
         h("div", {className: "slds-radio_button-group slds-m-bottom_xx-small"},
           COMPARE_KINDS.map(item =>
@@ -1772,7 +1979,7 @@ class App extends React.Component {
   }
 
   renderBody(model) {
-    if (model.mode === "compare") {
+    if (model.viewKind() === "compare") {
       if (model.section === "fields") {
         return this.renderFlsDiffTable(model);
       }
@@ -1959,6 +2166,92 @@ class App extends React.Component {
     );
   }
 
+  renderOrgModal(model) {
+    if (!model.orgExport.open) {
+      return null;
+    }
+    const exp = model.orgExport;
+    return h("div", {},
+      h("div", {className: "slds-modal slds-fade-in-open", role: "dialog", "aria-modal": "true", "data-testid": "pm-org-modal"},
+        h("div", {className: "slds-modal__container"},
+          h("button", {className: "slds-button slds-button_icon slds-modal__close", onClick: this.onCloseOrgExport, type: "button"},
+            h("svg", {className: "slds-button__icon slds-button__icon_large", "aria-hidden": "true"},
+              h("use", {xlinkHref: "symbols.svg#close"})
+            )
+          ),
+          h("div", {className: "slds-modal__header"},
+            h("h2", {className: "slds-modal__title"}, "Download org matrix")
+          ),
+          h("div", {className: "slds-modal__content slds-p-around_medium"},
+            exp.error
+              ? h("div", {className: "slds-notify slds-notify_alert slds-alert_error slds-m-bottom_small"}, exp.error)
+              : null,
+            h("div", {className: "slds-form-element"},
+              h("label", {className: "slds-form-element__label"}, "Objects"),
+              h("div", {className: "pm-org-objects"},
+                exp.objects.map(name =>
+                  h("span", {key: name, className: "slds-badge"},
+                    name + " ",
+                    h("button", {type: "button", className: "slds-button slds-button_icon slds-button_icon-x-small", onClick: () => this.onRemoveOrgObject(name)}, "×")
+                  )
+                )
+              ),
+              h("div", {className: "slds-form-element__control pm-relative", onClick: e => e.stopPropagation()},
+                h("input", {
+                  className: "slds-input",
+                  type: "search",
+                  placeholder: "Add an object",
+                  value: exp.objectQuery,
+                  onChange: this.onOrgObjectQuery
+                }),
+                exp.objectResults.length
+                  ? this.renderDropdown(exp.objectResults, obj => this.onAddOrgObject(obj.name), obj => obj.label + " (" + obj.name + ")", obj => obj.name)
+                  : null
+              )
+            ),
+            h("div", {className: "slds-m-top_small"},
+              h("label", {className: "slds-checkbox"},
+                h("input", {type: "checkbox", checked: exp.includeProfile, onChange: e => this.onOrgKind("includeProfile", e)}),
+                h("span", {className: "slds-checkbox_faux"}),
+                h("span", {className: "slds-form-element__label"}, "Profile")
+              ),
+              h("label", {className: "slds-checkbox slds-m-left_small"},
+                h("input", {type: "checkbox", checked: exp.includePermissionSet, onChange: e => this.onOrgKind("includePermissionSet", e)}),
+                h("span", {className: "slds-checkbox_faux"}),
+                h("span", {className: "slds-form-element__label"}, "Permission set")
+              ),
+              h("label", {className: "slds-checkbox slds-m-left_small"},
+                h("input", {type: "checkbox", checked: exp.includeGroup, onChange: e => this.onOrgKind("includeGroup", e)}),
+                h("span", {className: "slds-checkbox_faux"}),
+                h("span", {className: "slds-form-element__label"}, "Permission set group")
+              )
+            ),
+            h("div", {className: "slds-form-element slds-m-top_small"},
+              h("label", {className: "slds-form-element__label", htmlFor: "pm-org-cap"}, "Grantor cap"),
+              h("div", {className: "slds-form-element__control"},
+                h("input", {id: "pm-org-cap", className: "slds-input", type: "number", min: "1", max: "2000", value: exp.cap, onChange: this.onOrgCap})
+              )
+            ),
+            h("div", {className: "slds-box slds-theme_info slds-m-top_small"},
+              "One row per profile or permission set that has object permissions for these objects. Not every user. Not sharing. Permission set groups appear as their calculated permission set. If the org exceeds the grantor cap, the file is truncated."
+            )
+          ),
+          h("div", {className: "slds-modal__footer"},
+            h("button", {type: "button", className: "slds-button slds-button_neutral", onClick: this.onCloseOrgExport}, "Cancel"),
+            h("button", {
+              type: "button",
+              className: "slds-button slds-button_brand",
+              "data-testid": "pm-org-download",
+              disabled: exp.loading || !exp.objects.length,
+              onClick: this.onOrgDownload
+            }, exp.loading ? "Downloading…" : "Download CSV")
+          )
+        )
+      ),
+      h("div", {className: "slds-backdrop slds-backdrop_open"})
+    );
+  }
+
   render() {
     let {model} = this.props;
     return h("div", {"data-testid": "pm-page"},
@@ -1968,7 +2261,23 @@ class App extends React.Component {
         sfLink: model.sfLink,
         sfHost: model.sfHost,
         spinnerCount: model.spinnerCount,
-        ...model.userInfoModel.getProps()
+        ...model.userInfoModel.getProps(),
+        utilityItems: [
+          h("div", {
+            key: "help-btn",
+            className: "slds-builder-header__utilities-item slds-p-top_x-small slds-p-horizontal_x-small sfir-border-none"
+          },
+          h("button", {
+            className: "slds-button slds-button_icon slds-button_icon-border-filled",
+            title: "Permissions Help",
+            onClick: this.onToggleHelp
+          },
+          h("svg", {className: "slds-button__icon", "aria-hidden": "true"},
+            h("use", {xlinkHref: "symbols.svg#question"})
+          )
+          )
+          )
+        ]
       }),
       h("div", {className: "slds-m-top_xx-large sfir-page-container"},
         h("div", {className: "slds-card slds-m-around_medium"},
@@ -1983,22 +2292,27 @@ class App extends React.Component {
                 h("span", {}, model.infoMessage)
               )
               : null,
+            model.showHelp
+              ? h("div", {className: "slds-box slds-theme_info slds-m-bottom_small"},
+                "Shows profile, permission set, and permission set group access only. Does not include sharing rules, OWD, or record-level access. Field list is limited to fields you can describe. Permission set groups appear as the calculated group set."
+              )
+              : null,
             h("fieldset", {className: "slds-form-element slds-m-bottom_small"},
-              h("legend", {className: "slds-form-element__legend slds-form-element__label"}, "Lens"),
+              h("legend", {className: "slds-form-element__legend slds-form-element__label"}, "Subject"),
               h("div", {className: "slds-form-element__control"},
-                h("div", {className: "slds-radio_button-group", "data-testid": "pm-modes"},
-                  MODES.map(item =>
+                h("div", {className: "slds-radio_button-group", "data-testid": "pm-subject-kinds"},
+                  SUBJECT_KINDS.map(item =>
                     h("span", {key: item.key, className: "slds-button slds-radio_button"},
                       h("input", {
                         type: "radio",
-                        id: "pm-mode-" + item.key,
-                        name: "pm-mode",
+                        id: "pm-subject-kind-" + item.key,
+                        name: "pm-subject-kind",
                         value: item.key,
-                        "data-testid": "pm-mode-" + item.key,
-                        checked: model.mode === item.key,
-                        onChange: this.onModeChange
+                        "data-testid": "pm-subject-kind-" + item.key,
+                        checked: model.subjectKind === item.key,
+                        onChange: () => this.onSubjectKind(item.key)
                       }),
-                      h("label", {className: "slds-radio_button__label", htmlFor: "pm-mode-" + item.key},
+                      h("label", {className: "slds-radio_button__label", htmlFor: "pm-subject-kind-" + item.key},
                         h("span", {className: "slds-radio_faux"}, item.label)
                       )
                     )
@@ -2007,48 +2321,61 @@ class App extends React.Component {
               )
             ),
             h("div", {className: "slds-grid slds-gutters_small slds-wrap"},
-              model.mode === "user"
+              model.subjectKind === "user"
                 ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderUserPicker(model))
                 : null,
-              model.mode === "profile"
+              model.subjectKind === "profile"
                 ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderProfilePicker(model))
                 : null,
-              model.mode === "profile"
+              model.subjectKind === "permissionSet"
                 ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderScopeSearch(model))
                 : null,
-              model.mode === "compare"
-                ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderCompareSide(model, "left"))
-                : null,
-              model.mode === "compare"
+              model.compareEnabled
                 ? h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderCompareSide(model, "right"))
                 : null,
               h("div", {className: "slds-col slds-size_1-of-1 slds-medium-size_1-of-2"}, this.renderObjectPicker(model))
             ),
-            model.mode === "object"
-              ? h("div", {className: "slds-m-top_small"},
-                this.renderParentPicker(model),
-                h("p", {className: "slds-text-body_small slds-m-top_x-small"},
-                  h("a", {href: "#", onClick: this.onSwitchToUser, "data-testid": "pm-switch-user"}, "Switch to User"),
-                  " to see effective permissions for a selected user on this object."
-                )
-              )
+            h("div", {className: "slds-m-top_small slds-grid slds-gutters_small"},
+              h("button", {
+                type: "button",
+                className: "slds-button slds-button_neutral",
+                "data-testid": "pm-compare-toggle",
+                onClick: this.onToggleCompare
+              }, model.compareEnabled ? "Hide compare" : "Compare"),
+              h("button", {
+                type: "button",
+                className: "slds-button slds-button_neutral",
+                "data-testid": "pm-org-export",
+                onClick: this.onOpenOrgExport
+              }, "Download org matrix")
+            ),
+            model.canLoad() && model.viewKind() !== "compare"
+              ? h("div", {className: "slds-m-top_small"}, this.renderParentPicker(model))
               : null,
-            model.mode === "user" && model.parents.length
+            model.subjectKind === "user" && model.parents.length
               ? h("p", {className: "slds-text-body_small slds-m-top_small", "data-testid": "pm-assignments"},
                 "Assignments: " + model.parents.map(parent => parentKindLabel(parent.kind) + ": " + parent.label).join(" · ")
               )
-              : null,
-            h("div", {className: "slds-m-top_small"}, this.renderToolbar(model))
+              : null
           )
         ),
-        this.renderSummary(model),
         h("div", {className: "slds-card slds-m-around_medium"},
+          h("div", {className: "slds-card__header"},
+            h("div", {className: "slds-grid slds-grid_align-spread slds-grid_vertical-align-center slds-wrap slds-size_1-of-1"},
+              h("h2", {className: "slds-card__header-title"}, model.viewKind() === "compare" ? "Compare" : "Effective access"),
+              h("div", {className: "slds-grid slds-grid_vertical-align-center"},
+                this.renderSummary(model),
+                this.renderToolbar(model)
+              )
+            )
+          ),
           h("div", {className: "slds-card__body slds-card__body_inner"},
             this.renderSections(model),
             h("div", {className: "slds-m-top_small", "data-testid": "pm-section-body"}, this.renderBody(model))
           )
         )
-      )
+      ),
+      this.renderOrgModal(model)
     );
   }
 }

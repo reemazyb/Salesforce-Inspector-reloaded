@@ -14,13 +14,15 @@ Native User Access Summary and Object Access exist. They are slow to search and 
 
 ## Shape
 
-One page, three lenses, four tabs. One `AccessSnapshot`:
+One page, subject-first, four tabs. One `AccessSnapshot` of grantors:
 
 - `parents` (Profile, Permission Set, Permission Set Group as `PermissionSet` rows)
 - `objectRows` (OLS per sobject, OR across parents, source labels)
 - `fieldRows` (FLS when an object is selected)
 - `userPerms` (boolean `Permissions*` on `PermissionSet`)
 - `customPerms` (`SetupEntityAccess` + `CustomPermission`)
+
+Compare is a second subject, not a lens. Org export is a separate `OrgMatrixRow` pull (grantor × object OLS CSV), not an `AccessSnapshot` of every user.
 
 v1 is read-only. There is no FLS/OLS write, muting editor, or bulk assign.
 

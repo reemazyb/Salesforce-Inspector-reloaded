@@ -6,26 +6,34 @@ Open it from the popup **Data & Metadata** section, or from the Chrome command *
 
 ![User summary](assets/images/permissions-user.png)
 
-## Lenses
+## Subject
 
-**User.** Pick a user. The page shows effective object access from the profile, permission sets, and permission set groups, plus user permissions and custom permissions. Each granted cell lists the source labels. Pick an object to see field-level security for that user.
+Pick a **User**, **Profile**, or **Permission set**. A permission set group is a permission set pick. The tables show grantors as columns. The first column stays pinned.
 
-**Object.** Pick an object. The page loads every profile, permission set, and permission set group that has an `ObjectPermissions` row for that object. Add extra columns if you need them. Open the Fields tab for an FLS matrix.
+Leave the subject empty and pick an object to see which profiles and permission sets grant OLS on that object. The live table shows at most 40 grantors. Use **Download org matrix** for the rest.
 
-**Profile.** Pick a profile, or search a permission set. The page shows that parent's object, user, and custom permissions. Pick an object for FLS.
+Pick an object in any view to open the Fields tab.
 
-**Compare.** Pick two subjects. Each side can be a user, a profile, or a permission set. The tables show left vs right and default to differences only. Pick an object to compare FLS.
+## Compare
+
+Click **Compare**, then pick a second user, profile, or permission set. The tables show left vs right and default to differences only.
 
 ## Tabs
 
-- **Objects.** CRUD, View All, and Modify All.
+- **Objects.** CRUD, View All, and Modify All, one column group per grantor.
 - **Fields.** Read and Edit. Limited to fields the current Inspector user can describe.
-- **User permissions.** System permissions such as View All Data, with granted-by labels.
-- **Custom permissions.** Granted custom permissions and their sources.
+- **User permissions.** System permissions such as View All Data.
+- **Custom permissions.** Granted custom permissions.
 
 ## Export
 
-**Copy CSV** and **Export CSV** download the filtered tables: objects, fields, user permissions, and custom permissions.
+**Copy CSV** and **Download CSV** export the visible table.
+
+**Download org matrix** opens a modal. Default objects are Account, Contact, Opportunity, Lead, and Case. The file is one row per profile or permission set that has `ObjectPermissions` for those objects.
+
+Columns: Object, Object label, Parent, Kind, Read, Create, Edit, Delete, View All, Modify All.
+
+The default grantor cap is 500. The hard cap is 2000. The file is truncated when the org has more grantors.
 
 The page does not write FLS, OLS, or assignments. Field Creator remains the write path for new-field FLS.
 
@@ -36,3 +44,4 @@ The page does not write FLS, OLS, or assignments. Field Creator remains the writ
 - Missing `ObjectPermissions` or `FieldPermissions` rows display as no access.
 - Non-permissionable describe fields display as Always.
 - `describe` only returns fields the current Inspector user can see.
+- Live grantor columns cap at 40.
